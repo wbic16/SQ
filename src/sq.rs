@@ -613,3 +613,188 @@ pub fn run_toc(phext_map: &HashMap<phext::Coordinate, String>, spec: &TocSpec) -
         TocMode::Full => unreachable!(),
     }
 }
+
+//------------------------------------------------------------------------------------------------------------
+// Exocortical Epoch conversion — backs GET /api/v2/ee
+//
+// EE 1 begins at unix 1795327200 (2026-11-22T00:00:00-06:00, i.e. 06:00:00Z); each epoch
+// spans 420 seconds:
+//     EE(t) = floor((t - 1795327200) / 420) + 1
+// Pre-anchor instants compute to EE <= 0 and are returned as-is, never clamped.
+//
+// Convergence note: libphext::ee (wbic16/libphext-rs@exo, f58e7ad) is the shared
+// implementation of this formula (ee_at / ee_range / ee_from_iso8601 / unix_from_iso8601 /
+// iso8601_from_unix / format_ee, with the anchor re-exported from libphext's epoch module).
+// SQ pins libphext from crates.io, which does not carry `ee` yet, so the conversion is
+// implemented locally here. Once a libphext release carrying `ee` is published and SQ's
+// Cargo.toml pin moves to it, parse_ee_spec / run_ee should become thin wrappers over
+// libphext::ee and this local math should be deleted.
+//------------------------------------------------------------------------------------------------------------
+pub const EE_ANCHOR_UNIX: i64 = 1795327200;
+pub const EE_LENGTH_SECONDS: i64 = 420;
+
+pub struct EeSpec {
+    pub unix: i64,
+    pub note: Option<String>,
+}
+
+pub fn ee_at(unix: i64) -> i64 {
+    (unix - EE_ANCHOR_UNIX).div_euclid(EE_LENGTH_SECONDS) + 1
+}
+
+pub fn ee_start(epoch: i64) -> i64 {
+    EE_ANCHOR_UNIX + (epoch - 1) * EE_LENGTH_SECONDS
+}
+
+pub fn parse_ee_spec(ts: Option<&String>, iso: Option<&String>, ee: Option<&String>) -> Result<EeSpec, String> {
+    let present = |v: Option<&String>| v.map_or(false, |s| !s.trim().is_empty());
+    let count = present(ts) as usize + present(iso) as usize + present(ee) as usize;
+    if count == 0 {
+        return Err("ee requires one of ts=, iso= or ee=".to_string());
+    }
+    if count > 1 {
+        return Err("ee accepts exactly one of ts=, iso= or ee=".to_string());
+    }
+    if let Some(raw) = ts.filter(|s| !s.trim().is_empty()) {
+        let unix: i64 = raw.trim().parse().map_err(|_| format!("invalid ts (unix seconds): {}", raw))?;
+        return Ok(EeSpec { unix, note: None });
+    }
+    if let Some(raw) = ee.filter(|s| !s.trim().is_empty()) {
+        let epoch: i64 = raw.trim().parse().map_err(|_| format!("invalid ee (epoch number): {}", raw))?;
+        return Ok(EeSpec { unix: ee_start(epoch), note: None });
+    }
+    let raw = iso.filter(|s| !s.trim().is_empty()).unwrap();
+    let (unix, had_zone) = parse_iso8601(raw.trim())?;
+    let note = if had_zone { None } else { Some("no zone offset given; interpreted as UTC".to_string()) };
+    Ok(EeSpec { unix, note })
+}
+
+pub fn run_ee(spec: &EeSpec) -> String {
+    let epoch = ee_at(spec.unix);
+    let start = ee_start(epoch);
+    let mut out = serde_json::json!({
+        "unix": spec.unix,
+        "iso": iso8601_from_unix(spec.unix),
+        "ee": epoch,
+        "ee_start_unix": start,
+        "ee_end_unix": start + EE_LENGTH_SECONDS,
+    });
+    if let Some(note) = &spec.note {
+        out["note"] = serde_json::json!(note);
+    }
+    out.to_string()
+}
+
+//------------------------------------------------------------------------------------------------------------
+// civil calendar math (Howard Hinnant's algorithms) — days are days since 1970-01-01
+//------------------------------------------------------------------------------------------------------------
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn iso8601_from_unix(unix: i64) -> String {
+    let days = unix.div_euclid(86400);
+    let secs = unix.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+//------------------------------------------------------------------------------------------------------------
+// Strict ISO8601 subset parser: YYYY-MM-DD, optional [T|t|space]HH:MM[:SS[.fraction]],
+// optional zone Z | z | ±HH:MM | ±HHMM | ±HH. Returns (unix, had_zone).
+//------------------------------------------------------------------------------------------------------------
+fn parse_iso8601(text: &str) -> Result<(i64, bool), String> {
+    let s = text.trim();
+    let b = s.as_bytes();
+    let err = || format!("invalid ISO8601 datetime: {}", text);
+    let digits = |from: usize, len: usize| -> Option<i64> {
+        if from + len > b.len() { return None; }
+        let mut v: i64 = 0;
+        for i in from..from + len {
+            if !b[i].is_ascii_digit() { return None; }
+            v = v * 10 + (b[i] - b'0') as i64;
+        }
+        Some(v)
+    };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' { return Err(err()); }
+    let year = digits(0, 4).ok_or_else(err)?;
+    let month = digits(5, 2).ok_or_else(err)?;
+    let day = digits(8, 2).ok_or_else(err)?;
+    if !(1..=12).contains(&month) { return Err(err()); }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day < 1 || day > days_in_month[(month - 1) as usize] { return Err(err()); }
+    let mut idx = 10usize;
+    let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
+    if idx < b.len() {
+        if b[idx] != b'T' && b[idx] != b't' && b[idx] != b' ' { return Err(err()); }
+        idx += 1;
+        hh = digits(idx, 2).ok_or_else(err)?;
+        idx += 2;
+        if idx >= b.len() || b[idx] != b':' { return Err(err()); }
+        idx += 1;
+        mm = digits(idx, 2).ok_or_else(err)?;
+        idx += 2;
+        if idx < b.len() && b[idx] == b':' {
+            idx += 1;
+            ss = digits(idx, 2).ok_or_else(err)?;
+            idx += 2;
+            if idx < b.len() && (b[idx] == b'.' || b[idx] == b',') {
+                idx += 1;
+                let start = idx;
+                while idx < b.len() && b[idx].is_ascii_digit() { idx += 1; }
+                if idx == start { return Err(err()); }
+                // fractional seconds are below this route's one-second resolution; truncated
+            }
+        }
+        if hh > 23 || mm > 59 || ss > 60 { return Err(err()); }
+    }
+    let mut offset: i64 = 0;
+    let mut had_zone = false;
+    if idx < b.len() {
+        match b[idx] {
+            b'Z' | b'z' => {
+                had_zone = true;
+                idx += 1;
+            }
+            b'+' | b'-' => {
+                let sign: i64 = if b[idx] == b'-' { -1 } else { 1 };
+                idx += 1;
+                let zh = digits(idx, 2).ok_or_else(err)?;
+                idx += 2;
+                let mut zm: i64 = 0;
+                if idx < b.len() && b[idx] == b':' { idx += 1; }
+                if idx + 2 <= b.len() {
+                    zm = digits(idx, 2).ok_or_else(err)?;
+                    idx += 2;
+                }
+                if zh > 23 || zm > 59 { return Err(err()); }
+                offset = sign * (zh * 3600 + zm * 60);
+                had_zone = true;
+            }
+            _ => return Err(err()),
+        }
+    }
+    if idx != b.len() { return Err(err()); }
+    let days = days_from_civil(year, month, day);
+    Ok((days * 86400 + hh * 3600 + mm * 60 + ss - offset, had_zone))
+}

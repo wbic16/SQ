@@ -889,3 +889,94 @@ fn test_toc_progressive_modes() {
     mode: crate::sq::TocMode::Full, prefix: vec![], step: 1, scale: None });
   assert_eq!(legacy, full);
 }
+
+//------------------------------------------------------------------------------------------------------------
+// Exocortical Epoch conversion (/api/v2/ee) — EE 1 = unix 1795327200, 420 s epochs
+//------------------------------------------------------------------------------------------------------------
+#[cfg(test)]
+fn ee_json(ts: Option<&str>, iso: Option<&str>, ee: Option<&str>) -> serde_json::Value {
+  let spec = crate::sq::parse_ee_spec(
+    ts.map(|s| s.to_string()).as_ref(),
+    iso.map(|s| s.to_string()).as_ref(),
+    ee.map(|s| s.to_string()).as_ref(),
+  ).unwrap();
+  serde_json::from_str(&crate::sq::run_ee(&spec)).unwrap()
+}
+
+#[test]
+fn test_ee_anchor_start() {
+  let v = ee_json(Some("1795327200"), None, None);
+  assert_eq!(v["unix"], serde_json::json!(1795327200));
+  assert_eq!(v["iso"], serde_json::json!("2026-11-22T06:00:00Z"));
+  assert_eq!(v["ee"], serde_json::json!(1));
+  assert_eq!(v["ee_start_unix"], serde_json::json!(1795327200));
+  assert_eq!(v["ee_end_unix"], serde_json::json!(1795327620));
+}
+
+#[test]
+fn test_ee_anchor_end_and_next() {
+  let v = ee_json(Some("1795327619"), None, None);
+  assert_eq!(v["ee"], serde_json::json!(1));
+  let v = ee_json(Some("1795327620"), None, None);
+  assert_eq!(v["ee"], serde_json::json!(2));
+  assert_eq!(v["ee_start_unix"], serde_json::json!(1795327620));
+  assert_eq!(v["ee_end_unix"], serde_json::json!(1795328040));
+}
+
+#[test]
+fn test_ee_iso_with_offset() {
+  let v = ee_json(None, Some("2026-11-22T00:00:00-06:00"), None);
+  assert_eq!(v["unix"], serde_json::json!(1795327200));
+  assert_eq!(v["ee"], serde_json::json!(1));
+  assert_eq!(v["iso"], serde_json::json!("2026-11-22T06:00:00Z"));
+}
+
+#[test]
+fn test_ee_pre_anchor_unix_zero() {
+  let v = ee_json(Some("0"), None, None);
+  assert_eq!(v["ee"], serde_json::json!(-4274588));
+  assert_eq!(v["ee_start_unix"], serde_json::json!(-180));
+  assert_eq!(v["ee_end_unix"], serde_json::json!(240));
+  assert_eq!(v["iso"], serde_json::json!("1970-01-01T00:00:00Z"));
+}
+
+#[test]
+fn test_ee_inverse() {
+  let v = ee_json(None, None, Some("1"));
+  assert_eq!(v["unix"], serde_json::json!(1795327200));
+  assert_eq!(v["ee"], serde_json::json!(1));
+  let v = ee_json(None, None, Some("1450"));
+  assert_eq!(v["unix"], serde_json::json!(1795327200 + 1449 * 420));
+  assert_eq!(v["ee"], serde_json::json!(1450));
+}
+
+#[test]
+fn test_ee_naive_iso_gets_note() {
+  let v = ee_json(None, Some("2026-11-22T06:00:00"), None);
+  assert_eq!(v["unix"], serde_json::json!(1795327200));
+  assert_eq!(v["note"], serde_json::json!("no zone offset given; interpreted as UTC"));
+}
+
+#[test]
+fn test_ee_garbage_rejected() {
+  let bad = crate::sq::parse_ee_spec(Some(&"abc".to_string()), None, None);
+  assert!(bad.is_err());
+  let bad = crate::sq::parse_ee_spec(None, Some(&"not-a-date".to_string()), None);
+  assert!(bad.is_err());
+  let bad = crate::sq::parse_ee_spec(None, Some(&"2026-13-01T00:00:00Z".to_string()), None);
+  assert!(bad.is_err());
+  let bad = crate::sq::parse_ee_spec(None, None, None);
+  assert!(bad.is_err());
+  let bad = crate::sq::parse_ee_spec(Some(&"1".to_string()), None, Some(&"1".to_string()));
+  assert!(bad.is_err());
+}
+
+#[test]
+fn test_ee_range_contains_instant() {
+  for t in [1795327200i64, 1795327620, 0, -180, 1895327200] {
+    let start = crate::sq::ee_start(crate::sq::ee_at(t));
+    assert!(start <= t && t < start + crate::sq::EE_LENGTH_SECONDS);
+  }
+  assert_eq!(crate::sq::iso8601_from_unix(1795327200), "2026-11-22T06:00:00Z");
+  assert_eq!(crate::sq::iso8601_from_unix(-180), "1969-12-31T23:57:00Z");
+}

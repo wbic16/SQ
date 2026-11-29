@@ -7,6 +7,8 @@
 //   - Added: /api/v2/query — coordinate ranges (from/to) and coordinate sets (set=, or POST body)
 //   - Fixed: API proxy cache keyed on the full conversation, not just the last user message
 //   - Added: X-SQ-API-Key accepted in single-tenant mode; unmatched routes logged on 404
+// v0.6.3+ - Exocortical Epoch conversion
+//   - Added: /api/v2/ee — unix / ISO8601 / epoch conversion (EE 1 = unix 1795327200, 420 s epochs)
 // Seed cache (post-v0.6.0)
 //   - Added: /api/v2/seed — the hash envelope: xxh3_128 of every populated scroll, nothing else
 //   - Added: /api/v2/fetch — cache-aware fetch (small 'unchanged' answer when the client
@@ -835,6 +837,8 @@ fn handle_tcp_connection_inner(
         reload_needed = true;
     } else if request.starts_with("GET /api/v2/query") || request.starts_with("POST /api/v2/query") {
         command = "query".to_string();
+    } else if request.starts_with("GET /api/v2/ee") {
+        command = "ee".to_string();
     } else {
         eprintln!("404: {}", request.lines().next().unwrap_or(""));
         send_response(stream, 404, "Not Found");
@@ -880,6 +884,16 @@ fn handle_tcp_connection_inner(
             }
         }
     } else { None };
+
+    // Exocortical Epoch conversion: a pure function of the parameters — answered
+    // directly from the spec, before the lock; needs no phext and no state
+    if command == "ee" {
+        match sq::parse_ee_spec(parsed.get("ts"), parsed.get("iso"), parsed.get("ee")) {
+            Ok(spec) => send_response(stream, 200, &sq::run_ee(&spec)),
+            Err(msg) => send_response(stream, 400, &format!("Bad Request: {}", msg)),
+        }
+        return;
+    }
 
     // Phase 3: Acquire lock, process, optionally write to disk
     let output = {
@@ -1448,6 +1462,8 @@ fn handle_multi_tenant_connection_with_reload(
         command = "json-export".to_string();
     } else if request.starts_with("GET /api/v2/query") || request.starts_with("POST /api/v2/query") {
         command = "query".to_string();
+    } else if request.starts_with("GET /api/v2/ee") {
+        command = "ee".to_string();
     } else {
         eprintln!("404: {}", request.lines().next().unwrap_or(""));
         send_response(&mut stream, 404, "Not Found");
@@ -1493,6 +1509,16 @@ fn handle_multi_tenant_connection_with_reload(
             }
         }
     } else { None };
+
+    // Exocortical Epoch conversion: a pure function of the parameters — answered
+    // directly from the spec; needs no phext, no tenant state, no lock
+    if command == "ee" {
+        match sq::parse_ee_spec(parsed.get("ts"), parsed.get("iso"), parsed.get("ee")) {
+            Ok(spec) => send_response(&mut stream, 200, &sq::run_ee(&spec)),
+            Err(msg) => send_response(&mut stream, 400, &format!("Bad Request: {}", msg)),
+        }
+        return;
+    }
 
     // Ensure tenant data directory exists
     if let Some(parent) = std::path::Path::new(&phext_path).parent() {
