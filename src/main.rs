@@ -48,6 +48,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 mod sq;
+mod resilience;
 mod seed;
 mod tests;
 mod mesh;
@@ -82,6 +83,13 @@ static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 struct ServerState {
     loaded_phext: String,
     loaded_map: HashMap<phext::Coordinate, String>,
+    // Resilience state (see resilience.rs): per-segment fault register, the loaded
+    // segments' identities (frame + hash), the whole-file fatal fault if one is in
+    // effect, and whether any load has ever succeeded for this phext.
+    load_faults: Vec<resilience::SegmentFault>,
+    load_segments: Vec<resilience::SegmentInfo>,
+    load_error: Option<String>,
+    have_good_load: bool,
 }
 
 // -----------------------------------------------------------------------------------------------------------
@@ -213,6 +221,54 @@ fn fetch_source(filename: String) -> HashMap::<phext::Coordinate, String> {
         if let Some(first) = chains[0].members.first() { return phext::explode(first); }
     }
     return phext::explode(&buffer);
+}
+
+// -----------------------------------------------------------------------------------------------------------
+// Resilient (re)load — see resilience.rs. Per-segment load with fault isolation and
+// last-good retention; a file that cannot be read at all keeps the previous map
+// serving and records a named fatal fault. There is no silent empty map.
+// -----------------------------------------------------------------------------------------------------------
+fn apply_load(state: &mut ServerState, phext_path: &str) {
+    // Last-good retention is per-phext: if the path switched, the previous map
+    // belongs to a different phext and must not bleed into this one.
+    let same_phext = state.loaded_phext == phext_path;
+    state.loaded_phext = phext_path.to_string();
+    let bytes = match std::fs::read(phext_path) {
+        Ok(b) => b,
+        Err(e) => {
+            state.load_error = Some(format!("Failed to read {}: {}", phext_path, e));
+            eprintln!("Load fault (fatal): {}", state.load_error.as_deref().unwrap_or(""));
+            if !same_phext {
+                state.loaded_map = Default::default();
+                state.load_segments = Vec::new();
+                state.load_faults = Vec::new();
+                state.have_good_load = false;
+            }
+            return;
+        }
+    };
+    // Chain-framed files keep the legacy path (documented seam in resilience.rs)
+    if resilience::has_chain_framing(&bytes) {
+        state.loaded_map = fetch_source(phext_path.to_string());
+        state.load_segments = Vec::new();
+        state.load_faults = Vec::new();
+        state.load_error = None;
+        state.have_good_load = true;
+        return;
+    }
+    let mut bytes = bytes;
+    if bytes.len() > MAX_BUFFER_SIZE { bytes.truncate(MAX_BUFFER_SIZE); }
+    let previous = if state.have_good_load && same_phext { Some(&state.loaded_map) } else { None };
+    let outcome = resilience::load_bytes(&bytes, previous);
+    for fault in &outcome.faults {
+        eprintln!("Load fault: frame {} bytes {}..{} {}: {}",
+            fault.frame, fault.byte_start, fault.byte_end, fault.kind, fault.detail);
+    }
+    state.loaded_map = outcome.map;
+    state.load_segments = outcome.segments;
+    state.load_faults = outcome.faults;
+    state.load_error = None;
+    state.have_good_load = true;
 }
 
 // -----------------------------------------------------------------------------------------------------------
@@ -453,6 +509,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = Arc::new(Mutex::new(ServerState {
             loaded_phext: String::new(),
             loaded_map: Default::default(),
+            load_faults: Vec::new(),
+            load_segments: Vec::new(),
+            load_error: None,
+            have_good_load: false,
         }));
 
         let mut connection_id: u64 = 0;
@@ -837,6 +897,10 @@ fn handle_tcp_connection_inner(
         reload_needed = true;
     } else if request.starts_with("GET /api/v2/query") || request.starts_with("POST /api/v2/query") {
         command = "query".to_string();
+    } else if request.starts_with("GET /api/v2/faults") {
+        command = "faults".to_string();
+    } else if request.starts_with("GET /api/v2/verify") {
+        command = "verify".to_string();
     } else if request.starts_with("GET /api/v2/ee") {
         command = "ee".to_string();
     } else {
@@ -904,12 +968,15 @@ fn handle_tcp_connection_inner(
 
         // Check if we need to reload (phext changed or explicit load)
         if reload_needed || state.loaded_phext != phext {
-            state.loaded_map = fetch_source(phext.clone());
-            state.loaded_phext = phext.clone();
+            apply_load(&mut state, &phext);
         }
 
         let mut output = String::new();
-        if let Some(spec) = &fetch_spec {
+        if command == "faults" {
+            output = resilience::fault_register_text(&state.load_faults, &state.load_error, state.have_good_load);
+        } else if command == "verify" {
+            output = resilience::verify_file(&phext, &state.load_segments);
+        } else if let Some(spec) = &fetch_spec {
             output = seed::run_fetch(&state.loaded_map, spec);
         } else if let Some(spec) = &query_spec {
             output = sq::run_query(&state.loaded_map, spec);
@@ -921,6 +988,25 @@ fn handle_tcp_connection_inner(
                 &mut state.loaded_map, phext::to_coordinate(coord.as_str()),
                 scroll.clone(), phext.clone(), algorithm, limit,
             );
+        }
+
+        // Resilience surfacing: a select into a faulted segment answers with the
+        // fault (never an empty body); status carries the fault register.
+        if command == "select" {
+            let c = phext::to_coordinate(coord.as_str());
+            if !state.loaded_map.contains_key(&c) {
+                if let Some(f) = resilience::fault_for_coordinate(&state.load_faults, &c) {
+                    output = format!("SegmentFault: frame {} bytes {}..{} {}: {}", f.frame, f.byte_start, f.byte_end, f.kind, f.detail);
+                } else if !state.have_good_load {
+                    if let Some(err) = &state.load_error {
+                        output = format!("SegmentFault: no successful load — {}", err);
+                    }
+                }
+            }
+        }
+        if command == "status" {
+            output += "\n";
+            output += &resilience::fault_register_text(&state.load_faults, &state.load_error, state.have_good_load);
         }
 
         // Only flush to disk when the command actually changed something
@@ -938,8 +1024,9 @@ fn handle_tcp_connection_inner(
 
     // Phase 4: Send response (no lock needed)
     let length = output.len();
+    let status_line = if output.starts_with("SegmentFault:") { "503 Service Unavailable" } else { "200 OK" };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {length}\r\n\r\n{output}"
+        "HTTP/1.1 {status_line}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {length}\r\n\r\n{output}"
     );
     let _ = stream.write_all(response.as_bytes());
 }
@@ -1462,6 +1549,10 @@ fn handle_multi_tenant_connection_with_reload(
         command = "json-export".to_string();
     } else if request.starts_with("GET /api/v2/query") || request.starts_with("POST /api/v2/query") {
         command = "query".to_string();
+    } else if request.starts_with("GET /api/v2/faults") {
+        command = "faults".to_string();
+    } else if request.starts_with("GET /api/v2/verify") {
+        command = "verify".to_string();
     } else if request.starts_with("GET /api/v2/ee") {
         command = "ee".to_string();
     } else {
@@ -1532,6 +1623,10 @@ fn handle_multi_tenant_connection_with_reload(
             Arc::new(Mutex::new(ServerState {
                 loaded_phext: String::new(),
                 loaded_map: Default::default(),
+                load_faults: Vec::new(),
+                load_segments: Vec::new(),
+                load_error: None,
+                have_good_load: false,
             }))
         }).clone()
     };
@@ -1543,12 +1638,15 @@ fn handle_multi_tenant_connection_with_reload(
         // Reload from disk if phext changed or first access
         let reload_needed = command == "load" || command == "json-export";
         if reload_needed || state.loaded_phext != phext_path {
-            state.loaded_map = fetch_source(phext_path.clone());
-            state.loaded_phext = phext_path.clone();
+            apply_load(&mut state, &phext_path);
         }
         
         let mut output = String::new();
-        if let Some(spec) = &fetch_spec {
+        if command == "faults" {
+            output = resilience::fault_register_text(&state.load_faults, &state.load_error, state.have_good_load);
+        } else if command == "verify" {
+            output = resilience::verify_file(&phext_path, &state.load_segments);
+        } else if let Some(spec) = &fetch_spec {
             output = seed::run_fetch(&state.loaded_map, spec);
         } else if let Some(spec) = &query_spec {
             output = sq::run_query(&state.loaded_map, spec);
@@ -1569,6 +1667,25 @@ fn handle_multi_tenant_connection_with_reload(
             );
         }
         
+        // Resilience surfacing: a select into a faulted segment answers with the
+        // fault (never an empty body); status carries the fault register.
+        if command == "select" {
+            let c = phext::to_coordinate(coord.as_str());
+            if !state.loaded_map.contains_key(&c) {
+                if let Some(f) = resilience::fault_for_coordinate(&state.load_faults, &c) {
+                    output = format!("SegmentFault: frame {} bytes {}..{} {}: {}", f.frame, f.byte_start, f.byte_end, f.kind, f.detail);
+                } else if !state.have_good_load {
+                    if let Some(err) = &state.load_error {
+                        output = format!("SegmentFault: no successful load — {}", err);
+                    }
+                }
+            }
+        }
+        if command == "status" {
+            output += "\n";
+            output += &resilience::fault_register_text(&state.load_faults, &state.load_error, state.have_good_load);
+        }
+
         // Flush to disk on mutation
         if is_mutation(&command) {
             let phext_buffer = sq::implode_ref(&state.loaded_map);
@@ -1581,7 +1698,8 @@ fn handle_multi_tenant_connection_with_reload(
     };
     
     // Send response
-    send_response(&mut stream, 200, &output);
+    let status_code = if output.starts_with("SegmentFault:") { 503 } else { 200 };
+    send_response(&mut stream, status_code, &output);
 }
 
 // -----------------------------------------------------------------------------------------------------------
