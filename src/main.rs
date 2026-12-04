@@ -49,6 +49,7 @@ use std::time::Duration;
 
 mod sq;
 mod resilience;
+mod snapshot;
 mod seed;
 mod tests;
 mod mesh;
@@ -82,7 +83,11 @@ static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 // -----------------------------------------------------------------------------------------------------------
 struct ServerState {
     loaded_phext: String,
-    loaded_map: HashMap<phext::Coordinate, String>,
+    // 0.7.0 two-level hosting (resilience.rs): the resident store (buffers +
+    // indexes + overlay) is the hosted state. `view` is a lazily materialized
+    // map for map-shaped commands only — never built on the select path.
+    store: resilience::HostedStore,
+    view: Option<HashMap<phext::Coordinate, String>>,
     // Resilience state (see resilience.rs): per-segment fault register, the loaded
     // segments' identities (frame + hash), the whole-file fatal fault if one is in
     // effect, and whether any load has ever succeeded for this phext.
@@ -195,32 +200,40 @@ fn fetch_source(filename: String) -> HashMap::<phext::Coordinate, String> {
             eprintln!("Warning: Failed to create empty phext {}: {}", filename, e);
         }
     }
-    let mut buffer: String = match std::fs::read_to_string(&filename) {
-        Ok(b) => b,
+    // 0.7.0: disk inflow is the mmap snapshot (snapshot.rs), the parse is
+    // libphext's loader via resilience::load_store, and the daemon's map is
+    // materialized from the two-level store. No read_to_string, and no
+    // silent empty map on a UTF-8 error — segment faults are reported.
+    let mut snap = match snapshot::take_snapshot(&filename) {
+        Ok(s) => s,
+        Err(snapshot::SnapshotError::Empty) => return HashMap::new(),
         Err(e) => {
-            eprintln!("Warning: Failed to read {} (creating empty): {}", filename, e);
-            String::new()
+            eprintln!("Warning: Failed to load {}: {:?}", filename, e);
+            return HashMap::new();
         }
     };
-
-    if buffer.len() > MAX_BUFFER_SIZE {
-        // in-place truncation: avoids allocating a second 512 MB string
-        buffer.truncate(MAX_BUFFER_SIZE);
+    let limit = snap.len.min(MAX_BUFFER_SIZE);
+    let member_filter: Option<usize> = std::env::var("SQ_MEMBER").ok().and_then(|v| v.parse().ok());
+    if resilience::has_chain_framing(&snap.bytes()[..limit]) {
+        let total = resilience::member_ranges(&snap.bytes()[..limit]).len();
+        eprintln!("Chain detected: {} universe(s). Hosting {}.", total,
+            member_filter.map(|k| format!("universe {}", k)).unwrap_or_else(|| "the fused chain".to_string()));
     }
-    // v0.6 chain support: a chain stream hosts ONE universe at a time.
-    // SQ_MEMBER selects the universe (1-based, default 1). Framing facts are reported, never hidden.
-    if buffer.contains(phext::CHAIN_BREAK) || buffer.contains(phext::CHAIN_CLOSE) {
-        let chains = phext::parse_chains(&buffer);
-        let total: usize = chains.iter().map(|c| c.members.len()).sum();
-        let want: usize = std::env::var("SQ_MEMBER").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
-        let mut idx = 0usize; let mut picked: Option<String> = None; let mut all_closed = true;
-        for c in &chains { all_closed = all_closed && c.closed; for m in &c.members { idx += 1; if idx == want { picked = Some(m.clone()); } } }
-        eprintln!("Chain detected: {} chain(s), {} universe(s), closed={}. Hosting universe {}.", chains.len(), total, all_closed, want);
-        if let Some(member) = picked { return phext::explode(&member); }
-        eprintln!("Warning: SQ_MEMBER={} out of range ({} universes); hosting universe 1.", want, total);
-        if let Some(first) = chains[0].members.first() { return phext::explode(first); }
+    let source = resilience::BufferSource::Mapped(snap.buffer.clone());
+    let outcome = match snapshot::guarded(|| resilience::load_store(&snap.bytes()[..limit], source, None, member_filter)) {
+        Ok(outcome) => outcome,
+        Err(()) => {
+            eprintln!("Warning: {} changed under its mapping during load; hosting empty.", filename);
+            snap.release();
+            return HashMap::new();
+        }
+    };
+    snap.release();
+    for fault in &outcome.faults {
+        eprintln!("Load fault: frame {} bytes {}..{} {}: {}",
+            fault.frame, fault.byte_start, fault.byte_end, fault.kind, fault.detail);
     }
-    return phext::explode(&buffer);
+    outcome.store.view_map()
 }
 
 // -----------------------------------------------------------------------------------------------------------
@@ -229,46 +242,186 @@ fn fetch_source(filename: String) -> HashMap::<phext::Coordinate, String> {
 // serving and records a named fatal fault. There is no silent empty map.
 // -----------------------------------------------------------------------------------------------------------
 fn apply_load(state: &mut ServerState, phext_path: &str) {
-    // Last-good retention is per-phext: if the path switched, the previous map
-    // belongs to a different phext and must not bleed into this one.
+    // Last-good retention is per-phext: if the path switched, the previous
+    // store belongs to a different phext and must not bleed into this one.
     let same_phext = state.loaded_phext == phext_path;
     state.loaded_phext = phext_path.to_string();
-    let bytes = match std::fs::read(phext_path) {
-        Ok(b) => b,
+    if !same_phext {
+        state.store = Default::default();
+        state.view = None;
+        state.load_segments = Vec::new();
+        state.load_faults = Vec::new();
+        state.have_good_load = false;
+    }
+    let mut snap = match snapshot::take_snapshot(phext_path) {
+        Ok(s) => s,
+        Err(snapshot::SnapshotError::Empty) => {
+            // An empty phext is a valid phext: host the empty store.
+            state.store = Default::default();
+            state.view = None;
+            state.load_segments = Vec::new();
+            state.load_faults = Vec::new();
+            state.load_error = None;
+            state.have_good_load = true;
+            return;
+        }
         Err(e) => {
-            state.load_error = Some(format!("Failed to read {}: {}", phext_path, e));
+            state.load_error = Some(match e {
+                snapshot::SnapshotError::Open(m) | snapshot::SnapshotError::Map(m) => m,
+                snapshot::SnapshotError::ChangedUnderMapping =>
+                    format!("{} changed under its mapping during load (snapshot rejected; last-good retained)", phext_path),
+                snapshot::SnapshotError::Empty => unreachable!(),
+            });
             eprintln!("Load fault (fatal): {}", state.load_error.as_deref().unwrap_or(""));
-            if !same_phext {
-                state.loaded_map = Default::default();
-                state.load_segments = Vec::new();
-                state.load_faults = Vec::new();
-                state.have_good_load = false;
+            return; // the previous store keeps serving — no silent empty map
+        }
+    };
+    let limit = snap.len.min(MAX_BUFFER_SIZE);
+    let bytes = &snap.bytes()[..limit];
+    let member_filter: Option<usize> = std::env::var("SQ_MEMBER").ok().and_then(|v| v.parse().ok());
+    if let Some(k) = member_filter {
+        if resilience::has_chain_framing(bytes) {
+            let total = resilience::member_ranges(bytes).len();
+            if k < 1 || k > total {
+                eprintln!("Warning: SQ_MEMBER={} out of range ({} universes); hosting universe 1.", k, total);
             }
+        }
+    }
+    let previous = if state.have_good_load { Some(&state.store) } else { None };
+    let source = resilience::BufferSource::Mapped(snap.buffer.clone());
+    let outcome = match snapshot::guarded(|| resilience::load_store(bytes, source, previous, member_filter)) {
+        Ok(outcome) => outcome,
+        Err(()) => {
+            state.load_error = Some(format!(
+                "{} changed under its mapping during load (snapshot rejected; last-good retained)", phext_path));
+            eprintln!("Load fault (fatal): {}", state.load_error.as_deref().unwrap_or(""));
             return;
         }
     };
-    // Chain-framed files keep the legacy path (documented seam in resilience.rs)
-    if resilience::has_chain_framing(&bytes) {
-        state.loaded_map = fetch_source(phext_path.to_string());
-        state.load_segments = Vec::new();
-        state.load_faults = Vec::new();
-        state.load_error = None;
-        state.have_good_load = true;
-        return;
-    }
-    let mut bytes = bytes;
-    if bytes.len() > MAX_BUFFER_SIZE { bytes.truncate(MAX_BUFFER_SIZE); }
-    let previous = if state.have_good_load && same_phext { Some(&state.loaded_map) } else { None };
-    let outcome = resilience::load_bytes(&bytes, previous);
+    // The read lock ends with the parse window (snapshot.rs): the hosted
+    // store is self-contained from here — the file may be replaced or
+    // edited freely; verify/reload are the only paths that look again.
+    snap.release();
     for fault in &outcome.faults {
         eprintln!("Load fault: frame {} bytes {}..{} {}: {}",
             fault.frame, fault.byte_start, fault.byte_end, fault.kind, fault.detail);
     }
-    state.loaded_map = outcome.map;
+    eprintln!("Loaded {}: {} member(s), {} segment(s), {} scroll(s), {} fault(s), pool {} worker(s)",
+        phext_path, outcome.store.members.len(), outcome.segments.len(),
+        outcome.store.scroll_count(), outcome.faults.len(), outcome.workers_used);
+    state.store = outcome.store;
+    state.view = None;
     state.load_segments = outcome.segments;
     state.load_faults = outcome.faults;
     state.load_error = None;
     state.have_good_load = true;
+}
+
+// -----------------------------------------------------------------------------------------------------------
+// The lazily materialized map view for map-shaped commands (fetch / query /
+// toc / diff / process fallbacks). Built at most once per load or mutation;
+// the select, status, and fault paths never build it.
+// -----------------------------------------------------------------------------------------------------------
+fn state_view(state: &mut ServerState) -> &HashMap<phext::Coordinate, String> {
+    if state.view.is_none() {
+        state.view = Some(state.store.view_map());
+    }
+    state.view.as_ref().unwrap()
+}
+
+fn state_view_mut(state: &mut ServerState) -> &mut HashMap<phext::Coordinate, String> {
+    if state.view.is_none() {
+        state.view = Some(state.store.view_map());
+    }
+    state.view.as_mut().unwrap()
+}
+
+// -----------------------------------------------------------------------------------------------------------
+// REST pre-dispatch for the commands the two-level store answers directly:
+// select/pull (index probe + one scroll out), insert/update/delete (overlay),
+// status (index facts only — no content scan). Returns true when handled.
+// -----------------------------------------------------------------------------------------------------------
+fn rest_pre_dispatch(
+    state: &mut ServerState,
+    command: &str,
+    coord: &str,
+    scroll: &str,
+    source_name: &str,
+    connection_id: u64,
+    output: &mut String,
+) -> bool {
+    let coordinate = phext::to_coordinate(coord);
+    match command {
+        "select" | "pull" => {
+            *output = state.store.get(&coordinate).unwrap_or_default();
+            true
+        }
+        "insert" => {
+            state.store.apply_insert(coordinate, scroll);
+            state.view = None;
+            *output = format!("Inserted {} bytes", scroll.len());
+            true
+        }
+        "update" => {
+            state.store.apply_update(coordinate, scroll.to_string());
+            state.view = None;
+            *output = format!("Updated {} bytes", scroll.len());
+            true
+        }
+        "delete" => {
+            let removed = state.store.apply_delete(&coordinate);
+            state.view = None;
+            *output = format!("Removed {} bytes", removed);
+            true
+        }
+        "status" => {
+            *output = format!("Hosting: {}\nConnection ID: {}\nPhext Size: {}\nScrolls: {}",
+                source_name, connection_id, state.store.hosted_bytes(), state.store.scroll_count());
+            true
+        }
+        _ => false,
+    }
+}
+
+// -----------------------------------------------------------------------------------------------------------
+// Persist after a mutation: implode the current view (one pass), write it
+// atomically (temp file + sync + rename + dir sync — the libphext durability
+// profile), then rebuild the store from the written bytes IN MEMORY. The
+// disk is never re-read to reconstruct state we just wrote.
+// -----------------------------------------------------------------------------------------------------------
+fn persist_state(state: &mut ServerState, phext_path: &str) {
+    let buffer = {
+        let view = state_view(state);
+        sq::implode_ref(view)
+    };
+    if let Err(e) = atomic_write(phext_path, buffer.as_bytes()) {
+        eprintln!("disk write failed for {}: {}", phext_path, e);
+        return;
+    }
+    let owned = Arc::new(buffer.into_bytes());
+    let source = resilience::BufferSource::Owned(owned.clone());
+    let outcome = resilience::load_store(&owned, source, None, None);
+    state.store = outcome.store;
+    state.load_segments = outcome.segments;
+    state.load_faults = outcome.faults;
+    state.view = None;
+}
+
+fn atomic_write(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = format!("{}.tmp-{}", path, std::process::id());
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------------------------------------
@@ -508,7 +661,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let state = Arc::new(Mutex::new(ServerState {
             loaded_phext: String::new(),
-            loaded_map: Default::default(),
+            store: Default::default(),
+            view: None,
             load_faults: Vec::new(),
             load_segments: Vec::new(),
             load_error: None,
@@ -972,20 +1126,22 @@ fn handle_tcp_connection_inner(
         }
 
         let mut output = String::new();
-        if command == "faults" {
+        let handled = rest_pre_dispatch(&mut state, &command, &coord, &scroll, &phext, connection_id, &mut output);
+        if handled {
+        } else if command == "faults" {
             output = resilience::fault_register_text(&state.load_faults, &state.load_error, state.have_good_load);
         } else if command == "verify" {
             output = resilience::verify_file(&phext, &state.load_segments);
         } else if let Some(spec) = &fetch_spec {
-            output = seed::run_fetch(&state.loaded_map, spec);
+            output = seed::run_fetch(state_view(&mut state), spec);
         } else if let Some(spec) = &query_spec {
-            output = sq::run_query(&state.loaded_map, spec);
+            output = sq::run_query(state_view(&mut state), spec);
         } else if let Some(spec) = &toc_spec {
-            output = sq::run_toc(&state.loaded_map, spec);
+            output = sq::run_toc(state_view(&mut state), spec);
         } else {
             let _ = sq::process(
                 connection_id, phext.clone(), &mut output, command.clone(),
-                &mut state.loaded_map, phext::to_coordinate(coord.as_str()),
+                state_view_mut(&mut state), phext::to_coordinate(coord.as_str()),
                 scroll.clone(), phext.clone(), algorithm, limit,
             );
         }
@@ -994,8 +1150,10 @@ fn handle_tcp_connection_inner(
         // fault (never an empty body); status carries the fault register.
         if command == "select" {
             let c = phext::to_coordinate(coord.as_str());
-            if !state.loaded_map.contains_key(&c) {
-                if let Some(f) = resilience::fault_for_coordinate(&state.load_faults, &c) {
+            if !state.store.contains(&c) {
+                if state.store.is_poisoned() {
+                    output = format!("SegmentFault: source changed under its mapping after load (snapshot poisoned); reload to re-host");
+                } else if let Some(f) = resilience::fault_for_coordinate(&state.load_faults, &c) {
                     output = format!("SegmentFault: frame {} bytes {}..{} {}: {}", f.frame, f.byte_start, f.byte_end, f.kind, f.detail);
                 } else if !state.have_good_load {
                     if let Some(err) = &state.load_error {
@@ -1012,10 +1170,7 @@ fn handle_tcp_connection_inner(
         // Only flush to disk when the command actually changed something
         // Uses implode_ref: borrows the map instead of cloning it
         if is_mutation(&command) {
-            let phext_buffer = sq::implode_ref(&state.loaded_map);
-            if let Err(e) = std::fs::write(&phext, &phext_buffer) {
-                eprintln!("[#{}] disk write failed for {}: {}", connection_id, phext, e);
-            }
+            persist_state(&mut state, &phext);
         }
 
         output
@@ -1622,7 +1777,8 @@ fn handle_multi_tenant_connection_with_reload(
         states.entry(phext_path.clone()).or_insert_with(|| {
             Arc::new(Mutex::new(ServerState {
                 loaded_phext: String::new(),
-                loaded_map: Default::default(),
+                store: Default::default(),
+            view: None,
                 load_faults: Vec::new(),
                 load_segments: Vec::new(),
                 load_error: None,
@@ -1642,23 +1798,25 @@ fn handle_multi_tenant_connection_with_reload(
         }
         
         let mut output = String::new();
-        if command == "faults" {
+        let handled = rest_pre_dispatch(&mut state, &command, &coord, &scroll, &phext_path, 0, &mut output);
+        if handled {
+        } else if command == "faults" {
             output = resilience::fault_register_text(&state.load_faults, &state.load_error, state.have_good_load);
         } else if command == "verify" {
             output = resilience::verify_file(&phext_path, &state.load_segments);
         } else if let Some(spec) = &fetch_spec {
-            output = seed::run_fetch(&state.loaded_map, spec);
+            output = seed::run_fetch(state_view(&mut state), spec);
         } else if let Some(spec) = &query_spec {
-            output = sq::run_query(&state.loaded_map, spec);
+            output = sq::run_query(state_view(&mut state), spec);
         } else if let Some(spec) = &toc_spec {
-            output = sq::run_toc(&state.loaded_map, spec);
+            output = sq::run_toc(state_view(&mut state), spec);
         } else {
             let _ = sq::process(
                 0,
                 phext_path.clone(),
                 &mut output,
                 command.clone(),
-                &mut state.loaded_map,
+                state_view_mut(&mut state),
                 phext::to_coordinate(coord.as_str()),
                 scroll.clone(),
                 phext_path.clone(),
@@ -1671,8 +1829,10 @@ fn handle_multi_tenant_connection_with_reload(
         // fault (never an empty body); status carries the fault register.
         if command == "select" {
             let c = phext::to_coordinate(coord.as_str());
-            if !state.loaded_map.contains_key(&c) {
-                if let Some(f) = resilience::fault_for_coordinate(&state.load_faults, &c) {
+            if !state.store.contains(&c) {
+                if state.store.is_poisoned() {
+                    output = format!("SegmentFault: source changed under its mapping after load (snapshot poisoned); reload to re-host");
+                } else if let Some(f) = resilience::fault_for_coordinate(&state.load_faults, &c) {
                     output = format!("SegmentFault: frame {} bytes {}..{} {}: {}", f.frame, f.byte_start, f.byte_end, f.kind, f.detail);
                 } else if !state.have_good_load {
                     if let Some(err) = &state.load_error {
@@ -1688,10 +1848,7 @@ fn handle_multi_tenant_connection_with_reload(
 
         // Flush to disk on mutation
         if is_mutation(&command) {
-            let phext_buffer = sq::implode_ref(&state.loaded_map);
-            if let Err(e) = std::fs::write(&phext_path, &phext_buffer) {
-                eprintln!("Failed to write {}: {}", phext_path, e);
-            }
+            persist_state(&mut state, &phext_path);
         }
         
         output
